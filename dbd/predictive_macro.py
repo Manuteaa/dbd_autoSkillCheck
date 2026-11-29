@@ -12,7 +12,6 @@ import argparse
 import contextlib
 from dataclasses import dataclass
 from pathlib import Path
-import queue
 import sys
 import threading
 import time
@@ -261,6 +260,49 @@ def draw_debug(frame: np.ndarray, detection: VisionResult | None, zones: tuple[Z
     return out
 
 
+class HotkeyState:
+    """One toggle per physical press; F9 always wins over F8."""
+    def __init__(self) -> None:
+        self.enabled = threading.Event()
+        self.enabled.set()
+        self.quitting = threading.Event()
+        self.f8_down = False
+
+    def update(self, f8_down: bool, f9_down: bool = False) -> None:
+        if f9_down:
+            self.quitting.set()
+            self.enabled.clear()
+            return
+        if self.quitting.is_set():
+            return
+        if f8_down and not self.f8_down:
+            if self.enabled.is_set():
+                self.enabled.clear()
+                print("PAUSED - F8 resumes, F9 exits", flush=True)
+            else:
+                self.enabled.set()
+                print("RESUMED - F8 pauses, F9 exits", flush=True)
+        self.f8_down = f8_down
+
+    def active(self) -> bool:
+        return self.enabled.is_set() and not self.quitting.is_set()
+
+
+def windows_hotkey_poll(state: HotkeyState):
+    """Use native Windows key state rather than repeated pynput keydown events."""
+    import ctypes
+    from ctypes import wintypes
+
+    get_key = ctypes.WinDLL("user32", use_last_error=True).GetAsyncKeyState
+    get_key.argtypes = (ctypes.c_int,)
+    get_key.restype = wintypes.SHORT
+
+    def poll() -> None:
+        state.update(bool(get_key(0x77) & 0x8000),
+                     bool(get_key(0x78) & 0x8000))
+    return poll
+
+
 def run(settings: Settings) -> None:
     if sys.platform != "win32" and settings.live:
         raise RuntimeError("Live keyboard injection is restricted to Windows; use --dry-run elsewhere")
@@ -276,26 +318,29 @@ def run(settings: Settings) -> None:
                              radius=settings.radius,
                              white_value=settings.white_value)
     controller = PredictiveController(detector, settings)
-    quitting = threading.Event()
-    enabled = threading.Event()
-    enabled.set()
-    log: queue.SimpleQueue[str] = queue.SimpleQueue()
+    hotkeys = HotkeyState()
+    quitting, enabled = hotkeys.quitting, hotkeys.enabled
+    listener = None
+    if sys.platform == "win32":
+        poll_hotkeys = windows_hotkey_poll(hotkeys)
+    else:
+        def poll_hotkeys():
+            pass
 
-    def on_key(key):
-        if key == keyboard.Key.f8:
-            if enabled.is_set():
-                enabled.clear()
-                log.put("Paused (F8 to resume)")
-            else:
-                enabled.set()
-                log.put("Resumed")
-        elif key == keyboard.Key.f9:
-            quitting.set()
-            return False
-        return None
+        def on_key(key):
+            if key == keyboard.Key.f8:
+                hotkeys.update(True)
+            elif key == keyboard.Key.f9:
+                hotkeys.update(False, True)
+                return False
+            return None
 
-    listener = keyboard.Listener(on_press=on_key)
-    listener.start()
+        def on_release(key):
+            if key == keyboard.Key.f8:
+                hotkeys.update(False)
+
+        listener = keyboard.Listener(on_press=on_key, on_release=on_release)
+        listener.start()
     last_report = time.perf_counter()
     last_geometry_check = 0.0
     last_foreground_check = 0.0
@@ -310,7 +355,27 @@ def run(settings: Settings) -> None:
             print(f"Mode: {'LIVE' if settings.live else 'DRY RUN'} | F8 pause/resume | F9 quit")
             print("For proper great-hit calibration, tune --latency-ms and --entry-offset-deg.")
             while not quitting.is_set():
+                poll_hotkeys()
+                if quitting.is_set():
+                    break
+                if not hotkeys.active():
+                    # Pause all frame capture and vision processing, not only input.
+                    controller.motion.reset()
+                    controller.samples_seen = 0
+                    controller.zones = ()
+                    controller.zone_time = 0.0
+                    controller.zone_last_scan = 0.0
+                    controller.last_detection = None
+                    controller.missing_since = None
+                    controller.has_disappeared_since = None
+                    frames = 0
+                    last_report = time.perf_counter()
+                    quitting.wait(0.01)
+                    continue
                 frame, captured_at = capture_bgr(sct, region)
+                poll_hotkeys()
+                if not hotkeys.active():
+                    continue
                 last_frame = frame
                 now = time.perf_counter()
                 frames += 1
@@ -331,6 +396,12 @@ def run(settings: Settings) -> None:
                         # If the game is unfocused, do not inject into other apps.
                         if not settings.live or (foreground_ok and is_allowed_window(settings)):
                             precise_wait_until(aim.deadline, settings.spin_ms / 1000)
+                            # Cancel pending input if paused/stopped during the wait.
+                            poll_hotkeys()
+                            if not hotkeys.active():
+                                continue
+                            if settings.live and not is_allowed_window(settings):
+                                continue
                             dispatched = time.perf_counter()
                             if settings.live:
                                 try:
@@ -364,16 +435,16 @@ def run(settings: Settings) -> None:
                           f"speed={controller.motion.speed or 0:.0f}deg/s "
                           f"{'ARMED' if enabled.is_set() else 'PAUSED'} "
                           f"window={'ok' if foreground_ok else 'blocked'}")
-                    while not log.empty():
-                        print(log.get())
                     last_report = now
                     frames = 0
     except KeyboardInterrupt:
         print("Stopping")
     finally:
         quitting.set()
-        listener.stop()
-        listener.join(timeout=0.5)
+        if listener is not None:
+            listener.stop()
+            listener.join(timeout=0.5)
+        print("Macro stopped.", flush=True)
 
 
 def main(argv: list[str] | None = None) -> None:
